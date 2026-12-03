@@ -68,13 +68,17 @@ class CloudRunTest {
                 .build()
         );
         var client = Airbyte.builder().serverURL(wiremock.getHttpBaseUrl() + "/v1").security(new Security().withBearerAuth("token")).build();
-        var snapshotClient = Airbyte.builder()
-            .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient())
-            .serverURL(wiremock.getHttpBaseUrl() + "/v1")
-            .security(new Security().withBearerAuth("token"))
-            .build();
-        Mockito.doReturn(client).when(task).client(Mockito.any());
-        Mockito.doReturn(snapshotClient).when(task).snapshotClient(Mockito.any());
+        Mockito.doReturn(AbstractAirbyteCloud.CloudClient.of(client)).when(task).client(Mockito.any());
+        // the compat client needs the RunContext of the run, which only exists when the task asks for the client
+        Mockito.doAnswer(invocation ->
+        {
+            var snapshotClient = Airbyte.builder()
+                .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient(new KestraHttpClientAdapter(invocation.getArgument(0), null)))
+                .serverURL(wiremock.getHttpBaseUrl() + "/v1")
+                .security(new Security().withBearerAuth("token"))
+                .build();
+            return AbstractAirbyteCloud.CloudClient.of(snapshotClient);
+        }).when(task).snapshotClient(Mockito.any());
         return task;
     }
 

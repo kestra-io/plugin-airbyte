@@ -46,6 +46,26 @@ import lombok.experimental.SuperBuilder;
         ),
         @Example(
             full = true,
+            title = "Run the sync through an authenticated HTTP proxy",
+            code = """
+                id: airbyte_cloud_sync_proxy
+                namespace: company.team
+
+                tasks:
+                  - id: sync
+                    type: io.kestra.plugin.airbyte.cloud.jobs.Sync
+                    token: \"{{ secret('AIRBYTE_TOKEN') }}\"
+                    connectionId: e3b1ce92-547c-436f-b1e8-23b6936c12cd
+                    proxy:
+                      type: HTTP
+                      address: proxy.company.com
+                      port: 3128
+                      username: kestra
+                      password: \"{{ secret('PROXY_PASSWORD') }}\"
+                """
+        ),
+        @Example(
+            full = true,
             title = "Link to the Airbyte Cloud job when the sync fails",
             code = """
                 id: airbyte_cloud_sync_with_link
