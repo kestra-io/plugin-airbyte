@@ -1,6 +1,9 @@
 package io.kestra.plugin.airbyte.cloud;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -35,6 +38,7 @@ import jakarta.inject.Inject;
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -54,11 +58,26 @@ class CloudRunTest {
     private DispatchQueueInterface<LogEntry> logQueue;
 
     // The SDK takes a server URL, and the protected client factories are reachable from this package, so no production seam is needed.
-    private static Sync task(WireMockRuntimeInfo wiremock) throws Exception {
+    private final List<Closeable> closeables = new CopyOnWriteArrayList<>();
+
+    private Closeable closeable() {
+        var closeable = Mockito.mock(Closeable.class);
+        closeables.add(closeable);
+        return closeable;
+    }
+
+    private void assertAllClosed() throws IOException {
+        assertThat(closeables, is(not(empty())));
+        for (var closeable : closeables) {
+            Mockito.verify(closeable).close();
+        }
+    }
+
+    private Sync task(WireMockRuntimeInfo wiremock) throws Exception {
         return task(wiremock, null);
     }
 
-    private static Sync task(WireMockRuntimeInfo wiremock, AssetFailureBehavior behavior) throws Exception {
+    private Sync task(WireMockRuntimeInfo wiremock, AssetFailureBehavior behavior) throws Exception {
         var task = Mockito.spy(
             Sync.builder()
                 .id(IdUtils.create())
@@ -68,13 +87,19 @@ class CloudRunTest {
                 .build()
         );
         var client = Airbyte.builder().serverURL(wiremock.getHttpBaseUrl() + "/v1").security(new Security().withBearerAuth("token")).build();
-        var snapshotClient = Airbyte.builder()
-            .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient())
-            .serverURL(wiremock.getHttpBaseUrl() + "/v1")
-            .security(new Security().withBearerAuth("token"))
-            .build();
-        Mockito.doReturn(client).when(task).client(Mockito.any());
-        Mockito.doReturn(snapshotClient).when(task).snapshotClient(Mockito.any());
+        Mockito.doReturn(new AbstractAirbyteCloud.CloudClient(client, closeable())).when(task).client(Mockito.any());
+        // the compat client needs the RunContext of the run, which only exists when the task asks for the client
+        Mockito.doAnswer(invocation ->
+        {
+            var adapter = Mockito.spy(new KestraHttpClientAdapter(invocation.getArgument(0), null));
+            closeables.add(adapter);
+            var snapshotClient = Airbyte.builder()
+                .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient(adapter))
+                .serverURL(wiremock.getHttpBaseUrl() + "/v1")
+                .security(new Security().withBearerAuth("token"))
+                .build();
+            return new AbstractAirbyteCloud.CloudClient(snapshotClient, adapter);
+        }).when(task).snapshotClient(Mockito.any());
         return task;
     }
 
@@ -141,6 +166,9 @@ class CloudRunTest {
             assertThat(new String(stream.readAllBytes(), StandardCharsets.UTF_8), not(containsString("hunter2")));
         }
         Mockito.verify(runContext, Mockito.atLeastOnce()).assets();
+
+        assertThat(closeables.size(), is(2));
+        assertAllClosed();
     }
 
     private void assertSnapshotWithConnectionBody(WireMockRuntimeInfo wiremock, long jobId, String dataResidencyField) throws Exception {
@@ -265,6 +293,25 @@ class CloudRunTest {
         assertThat(output.getJob().getStatus().value(), is("failed"));
         assertThat(output.getConnection(), notNullValue());
         Mockito.verify(runContext, Mockito.never()).assets();
+    }
+
+    @Test
+    void a_snapshot_mapping_failure_does_not_fail_the_task_and_still_closes_the_client(WireMockRuntimeInfo wiremock) throws Exception {
+        stubJob(55, "succeeded");
+        stubSnapshot();
+        var task = task(wiremock);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        try (var snapshots = Mockito.mockStatic(CloudSnapshots.class)) {
+            snapshots.when(() -> CloudSnapshots.toSnapshot(Mockito.any(), Mockito.any(), Mockito.any())).thenThrow(new IllegalStateException("cannot map"));
+
+            var out = task.run(runContext);
+
+            assertThat(out.getJob().getRowsSynced(), is(20L));
+            assertThat(out.getConnection(), nullValue());
+        }
+        assertThat(closeables.size(), is(2));
+        assertAllClosed();
     }
 
     @Test

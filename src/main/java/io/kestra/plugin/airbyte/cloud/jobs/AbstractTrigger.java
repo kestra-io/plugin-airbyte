@@ -11,8 +11,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.slf4j.Logger;
-
 import com.airbyte.api.Airbyte;
 import com.airbyte.api.models.errors.SDKError;
 import com.airbyte.api.models.operations.CancelJobRequest;
@@ -162,9 +160,13 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
 
     @Override
     public Output run(RunContext runContext) throws Exception {
-        Logger logger = runContext.logger();
+        try (var cloudClient = this.client(runContext)) {
+            return this.run(runContext, cloudClient.airbyte());
+        }
+    }
 
-        Airbyte client = this.client(runContext);
+    private Output run(RunContext runContext, Airbyte client) throws Exception {
+        var logger = runContext.logger();
 
         var rConnectionId = runContext.render(this.connectionId).as(String.class).orElse(null);
 
@@ -306,8 +308,10 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
     // Single-attempt client: kill() must not wait behind the 5-minute retry loop.
     private void cancelJob(RunContext runContext, Long jobId) {
         try {
-            var response = this.snapshotClient(runContext).jobs().cancelJob(new CancelJobRequest(jobId));
-            this.validate(response.rawResponse());
+            try (var cloudClient = this.snapshotClient(runContext)) {
+                var response = cloudClient.airbyte().jobs().cancelJob(new CancelJobRequest(jobId));
+                this.validate(response.rawResponse());
+            }
             runContext.logger().info("Cancelled Airbyte Cloud job {}", jobId);
         } catch (Exception e) {
             runContext.logger().warn("Could not cancel Airbyte Cloud job {}: {}", jobId, e.getMessage());
@@ -322,10 +326,38 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
     }
 
     private Optional<ConnectionSnapshot> fetchSnapshot(RunContext runContext, String rConnectionId) {
-        Airbyte client;
+        CloudClient cloudClient;
+        try {
+            cloudClient = this.snapshotClient(runContext);
+        } catch (Exception e) {
+            runContext.logger().warn(
+                "Unable to read connection {} from Airbyte Cloud, continuing without connection snapshot, job link and assets: {}",
+                rConnectionId, e.getMessage()
+            );
+            return Optional.empty();
+        }
+
+        try {
+            return fetchSnapshot(runContext, rConnectionId, cloudClient.airbyte());
+        } catch (Exception e) {
+            // a snapshot is best effort: whatever fails while reading or mapping it must not fail the task
+            runContext.logger().warn(
+                "Unable to read connection {} from Airbyte Cloud, continuing without connection snapshot, job link and assets: {}",
+                rConnectionId, e.getMessage()
+            );
+            return Optional.empty();
+        } finally {
+            try {
+                cloudClient.close();
+            } catch (Exception e) {
+                runContext.logger().debug("Unable to close the Airbyte Cloud HTTP client: {}", e.getMessage());
+            }
+        }
+    }
+
+    private Optional<ConnectionSnapshot> fetchSnapshot(RunContext runContext, String rConnectionId, Airbyte client) {
         ConnectionResponse connectionResponse;
         try {
-            client = this.snapshotClient(runContext);
             var connection = client.connections().getConnection(new GetConnectionRequest(rConnectionId));
             this.validate(connection.rawResponse());
             connectionResponse = connection.connectionResponse().orElseThrow(() -> new IllegalStateException("Empty connection response"));
