@@ -11,8 +11,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.slf4j.Logger;
-
 import com.airbyte.api.Airbyte;
 import com.airbyte.api.models.errors.SDKError;
 import com.airbyte.api.models.operations.CancelJobRequest;
@@ -168,7 +166,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
     }
 
     private Output run(RunContext runContext, Airbyte client) throws Exception {
-        Logger logger = runContext.logger();
+        var logger = runContext.logger();
 
         var rConnectionId = runContext.render(this.connectionId).as(String.class).orElse(null);
 
@@ -328,8 +326,9 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
     }
 
     private Optional<ConnectionSnapshot> fetchSnapshot(RunContext runContext, String rConnectionId) {
-        try (var cloudClient = this.snapshotClient(runContext)) {
-            return fetchSnapshot(runContext, rConnectionId, cloudClient.airbyte());
+        CloudClient cloudClient;
+        try {
+            cloudClient = this.snapshotClient(runContext);
         } catch (Exception e) {
             runContext.logger().warn(
                 "Unable to read connection {} from Airbyte Cloud, continuing without connection snapshot, job link and assets: {}",
@@ -337,6 +336,15 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
             );
             return Optional.empty();
         }
+
+        var snapshot = fetchSnapshot(runContext, rConnectionId, cloudClient.airbyte());
+        try {
+            cloudClient.close();
+        } catch (Exception e) {
+            // best effort: the snapshot is already read
+            runContext.logger().debug("Unable to close the Airbyte Cloud HTTP client: {}", e.getMessage());
+        }
+        return snapshot;
     }
 
     private Optional<ConnectionSnapshot> fetchSnapshot(RunContext runContext, String rConnectionId, Airbyte client) {

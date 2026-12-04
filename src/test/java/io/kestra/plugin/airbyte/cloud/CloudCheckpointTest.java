@@ -1,7 +1,11 @@
 package io.kestra.plugin.airbyte.cloud;
 
+import java.io.Closeable;
+import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -22,7 +26,9 @@ import jakarta.inject.Inject;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 @KestraTest
 @WireMockTest
@@ -33,7 +39,22 @@ class CloudCheckpointTest {
     @Inject
     private RunContextFactory runContextFactory;
 
-    private static Sync task(WireMockRuntimeInfo wiremock) throws Exception {
+    private final List<Closeable> closeables = new CopyOnWriteArrayList<>();
+
+    private Closeable closeable() {
+        var closeable = Mockito.mock(Closeable.class);
+        closeables.add(closeable);
+        return closeable;
+    }
+
+    private void assertAllClosed() throws IOException {
+        assertThat(closeables, is(not(empty())));
+        for (var closeable : closeables) {
+            Mockito.verify(closeable).close();
+        }
+    }
+
+    private Sync task(WireMockRuntimeInfo wiremock) throws Exception {
         var task = Mockito.spy(
             Sync.builder()
                 .id(IdUtils.create())
@@ -43,7 +64,7 @@ class CloudCheckpointTest {
                 .build()
         );
         var client = Airbyte.builder().serverURL("%s/v1".formatted(wiremock.getHttpBaseUrl())).security(new Security().withBearerAuth("token")).build();
-        Mockito.doReturn(AbstractAirbyteCloud.CloudClient.of(client)).when(task).client(Mockito.any());
+        Mockito.doReturn(new AbstractAirbyteCloud.CloudClient(client, closeable())).when(task).client(Mockito.any());
         // the compat client needs the RunContext of the run, which only exists when the task asks for the client
         Mockito.doAnswer(invocation ->
         {
@@ -52,7 +73,7 @@ class CloudCheckpointTest {
                 .serverURL("%s/v1".formatted(wiremock.getHttpBaseUrl()))
                 .security(new Security().withBearerAuth("token"))
                 .build();
-            return AbstractAirbyteCloud.CloudClient.of(snapshotClient);
+            return new AbstractAirbyteCloud.CloudClient(snapshotClient, closeable());
         }).when(task).snapshotClient(Mockito.any());
         return task;
     }
@@ -124,5 +145,8 @@ class CloudCheckpointTest {
         task.kill();
 
         verify(1, deleteRequestedFor(urlPathEqualTo("/v1/jobs/124")));
+        // the run, the snapshot read and the cancel each closed the client they opened
+        assertThat(closeables.size(), is(3));
+        assertAllClosed();
     }
 }

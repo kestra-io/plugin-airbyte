@@ -1,6 +1,7 @@
 package io.kestra.plugin.airbyte.cloud;
 
 import java.io.IOException;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
@@ -25,6 +26,7 @@ import io.kestra.core.runners.RunContextFactory;
 import jakarta.inject.Inject;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
+import static com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
@@ -168,13 +170,13 @@ class ProxyTest {
 
     @Test
     void rejectsInvalidProxyConfigurations() {
-        var socks = ProxyConfiguration.builder().type(Property.ofValue(java.net.Proxy.Type.SOCKS)).address(Property.ofValue("h")).port(Property.ofValue(1)).build();
+        var socks = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.SOCKS)).address(Property.ofValue("h")).port(Property.ofValue(1)).build();
         assertThat(assertThrows(IllegalArgumentException.class, () -> adapter(socks)).getMessage(), containsString("SOCKS"));
 
-        var noPort = ProxyConfiguration.builder().type(Property.ofValue(java.net.Proxy.Type.HTTP)).address(Property.ofValue("h")).build();
+        var noPort = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).address(Property.ofValue("h")).build();
         assertThat(assertThrows(IllegalArgumentException.class, () -> adapter(noPort)).getMessage(), containsString("proxy.port"));
 
-        var half = ProxyConfiguration.builder().type(Property.ofValue(java.net.Proxy.Type.HTTP)).address(Property.ofValue("h")).port(Property.ofValue(1)).username(Property.ofValue("u"))
+        var half = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP)).address(Property.ofValue("h")).port(Property.ofValue(1)).username(Property.ofValue("u"))
             .build();
         assertThat(assertThrows(IllegalArgumentException.class, () -> adapter(half)).getMessage(), containsString("together"));
     }
@@ -186,6 +188,38 @@ class ProxyTest {
 
         try (var adapter = adapter(direct)) {
             assertThat(adapter.send(HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/123")).GET().build()).statusCode(), is(200));
+        }
+    }
+
+    @Test
+    void customHttpClientStillRetriesAServerError(WireMockRuntimeInfo wiremock) throws Exception {
+        var runContext = runContextFactory.of(Map.of());
+        stubFor(get(urlPathEqualTo("/v1/jobs/retry")).inScenario("retry").whenScenarioStateIs(STARTED).willReturn(aResponse().withStatus(500)).willSetStateTo("ok"));
+        stubFor(get(urlPathEqualTo("/v1/jobs/retry")).inScenario("retry").whenScenarioStateIs("ok").willReturn(okJson(JOB)));
+
+        try (var adapter = new KestraHttpClientAdapter(runContext, null)) {
+            var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
+
+            var response = client.send(HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/retry")).GET().build());
+
+            assertThat(response.statusCode(), is(200));
+            verify(2, getRequestedFor(urlPathEqualTo("/v1/jobs/retry")));
+        }
+    }
+
+    @Test
+    void aTunnelRefusedForAnotherReasonThanCredentialsIsRetryable() throws Exception {
+        var runContext = runContextFactory.of(Map.of());
+        try (var proxy = new ConnectProxy(503); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "s3cret"))) {
+            // Apache surfaces a refused CONNECT either as an exception or as the proxy's own response, depending on timing:
+            // both must stay retryable, a 503 response being retried by CustomHttpClient
+            try {
+                assertThat(adapter.send(HttpRequest.newBuilder(URI.create("https://api.airbyte.test/v1/jobs/1")).GET().build()).statusCode(), is(503));
+            } catch (IOException e) {
+                assertThat(e instanceof NonRetryableIOException, is(false));
+                assertThat(e.getMessage(), containsString("HTTP status 503"));
+                assertThat(e.getMessage(), containsString("127.0.0.1:" + proxy.port()));
+            }
         }
     }
 }

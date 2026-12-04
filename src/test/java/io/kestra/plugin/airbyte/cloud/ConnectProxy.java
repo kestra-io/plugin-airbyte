@@ -48,7 +48,15 @@ final class ConnectProxy implements AutoCloseable {
     private final AtomicInteger rejections = new AtomicInteger();
     private final List<String> forwarded = new CopyOnWriteArrayList<>();
 
+    private final int connectStatus;
+
     ConnectProxy() throws IOException {
+        this(0);
+    }
+
+    /** @param connectStatus HTTP status answered to an authenticated CONNECT, 0 to drop the tunnel without an answer */
+    ConnectProxy(int connectStatus) throws IOException {
+        this.connectStatus = connectStatus;
         this.server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         var acceptor = new Thread(() ->
         {
@@ -99,7 +107,7 @@ final class ConnectProxy implements AutoCloseable {
                 var headers = new StringBuilder();
                 String header;
                 String proxyAuth = null;
-                int contentLength = 0;
+                var contentLength = 0;
                 while ((header = in.readLine()) != null && !header.isEmpty()) {
                     if (header.regionMatches(true, 0, "Proxy-Authorization:", 0, 20)) {
                         proxyAuth = header.substring(20).trim();
@@ -111,8 +119,8 @@ final class ConnectProxy implements AutoCloseable {
                     }
                 }
                 var body = new char[contentLength];
-                for (int read = 0; read < contentLength;) {
-                    int n = in.read(body, read, contentLength - read);
+                for (var read = 0; read < contentLength;) {
+                    var n = in.read(body, read, contentLength - read);
                     if (n < 0) {
                         return;
                     }
@@ -131,6 +139,10 @@ final class ConnectProxy implements AutoCloseable {
                     connectTarget.set(parts[1]);
                     connectAuth.set(proxyAuth);
                     connected.countDown();
+                    if (connectStatus != 0) {
+                        out.write(("HTTP/1.1 " + connectStatus + " Refused\r\nContent-Length: 0\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                        out.flush();
+                    }
                     return;
                 }
 

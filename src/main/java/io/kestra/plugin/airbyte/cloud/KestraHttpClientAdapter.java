@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.net.Proxy;
 import java.net.URISyntaxException;
 import java.net.http.HttpRequest;
@@ -16,6 +17,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
+
+import org.apache.hc.client5.http.impl.TunnelRefusedException;
 
 import com.airbyte.api.utils.HTTPClient;
 
@@ -38,13 +41,13 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
     private final String proxyAddress;
 
     public KestraHttpClientAdapter(RunContext runContext, ProxyConfiguration proxy) throws IllegalVariableEvaluationException {
-        var rendered = renderProxy(runContext, proxy);
-        this.proxyAddress = rendered == null ? null : rendered.address() + ":" + rendered.port();
+        var rProxy = renderProxy(runContext, proxy);
+        this.proxyAddress = rProxy == null ? null : rProxy.address() + ":" + rProxy.port();
         this.client = HttpClient.builder()
             .runContext(runContext)
             .configuration(
                 HttpConfiguration.builder()
-                    .proxy(rendered == null ? null : proxy)
+                    .proxy(rProxy == null ? null : proxy)
                     .allowFailed(Property.ofValue(true))
                     // a single attempt, whatever the core defaults are: the SDK client owns the retry policy
                     .retry(Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(2)).maxAttempts(1).build())
@@ -64,29 +67,29 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
             return null;
         }
 
-        var address = runContext.render(proxy.getAddress()).as(String.class).filter(a -> !a.isBlank()).orElse(null);
-        var type = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
+        var rAddress = runContext.render(proxy.getAddress()).as(String.class).filter(a -> !a.isBlank()).orElse(null);
+        var rType = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
 
-        if (type == Proxy.Type.SOCKS) {
+        if (rType == Proxy.Type.SOCKS) {
             throw new IllegalArgumentException("proxy.type SOCKS is not supported for Airbyte Cloud tasks, use HTTP");
         }
-        if (address == null) {
+        if (rAddress == null) {
             return null;
         }
-        if (type == Proxy.Type.DIRECT) {
+        if (rType == Proxy.Type.DIRECT) {
             runContext.logger().warn("proxy.address is set but proxy.type is DIRECT: the proxy is ignored, set proxy.type to HTTP to use it");
             return null;
         }
 
-        var port = runContext.render(proxy.getPort()).as(Integer.class)
+        var rPort = runContext.render(proxy.getPort()).as(Integer.class)
             .orElseThrow(() -> new IllegalArgumentException("proxy.port is required when proxy.address is set"));
-        var username = runContext.render(proxy.getUsername()).as(String.class).filter(u -> !u.isBlank()).orElse(null);
-        var password = runContext.render(proxy.getPassword()).as(String.class).filter(p -> !p.isEmpty()).orElse(null);
-        if ((username == null) != (password == null)) {
+        var rUsername = runContext.render(proxy.getUsername()).as(String.class).filter(u -> !u.isBlank()).orElse(null);
+        var rPassword = runContext.render(proxy.getPassword()).as(String.class).filter(p -> !p.isEmpty()).orElse(null);
+        if ((rUsername == null) != (rPassword == null)) {
             throw new IllegalArgumentException("proxy.username and proxy.password must be set together");
         }
 
-        return new RenderedProxy(address, port);
+        return new RenderedProxy(rAddress, rPort);
     }
 
     @Override
@@ -102,14 +105,14 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                         var body = response.getBody() == null ? new byte[0] : response.getBody().readAllBytes();
                         result.set(new BufferedResponse(response.getStatus().getCode(), request, response.getHeaders(), new ByteArrayInputStream(body)));
                     } catch (IOException e) {
-                        throw new java.io.UncheckedIOException(e);
+                        throw new UncheckedIOException(e);
                     }
                 }
             );
         } catch (HttpClientException | IllegalVariableEvaluationException e) {
             throw new IOException(e.getMessage(), e);
         } catch (RuntimeException e) {
-            throw asIOException(e);
+            throw asIOException(e, request);
         }
 
         if (result.get() == null) {
@@ -118,22 +121,35 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
 
         var response = result.get();
         // Only a proxy sends Proxy-Authenticate: depending on the target and the core client, a refused CONNECT can surface as a 407 response instead of an exception
-        if (proxyAddress != null && response.statusCode() == 407 && response.headers().firstValue("Proxy-Authenticate").isPresent()) {
+        if (response.statusCode() == 407 && response.headers().firstValue("Proxy-Authenticate").isPresent()) {
             throw new ProxyAuthenticationException(proxyAuthenticationMessage());
         }
         return response;
     }
 
     private String proxyAuthenticationMessage() {
-        return "Proxy authentication failed (407) for " + proxyAddress + ", check proxy.username and proxy.password";
+        return proxyAddress == null
+            ? "Proxy authentication failed (407) for the worker's system proxy, check its credentials in the JVM properties (http.proxyUser/http.proxyPassword, https.proxyUser/https.proxyPassword)"
+            : "Proxy authentication failed (407) for " + proxyAddress + ", check proxy.username and proxy.password";
     }
 
-    private IOException asIOException(RuntimeException e) {
+    private IOException asIOException(RuntimeException e, HttpRequest request) {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
-            // the proxy refused the CONNECT tunnel, typically a 407 because of wrong credentials
-            if (cause.getClass().getSimpleName().equals("TunnelRefusedException")) {
-                return new ProxyAuthenticationException(proxyAuthenticationMessage(), cause);
+            // the proxy answered the CONNECT with a non-2xx status: only a 407 is a credentials problem, 403/502/503... may be transient
+            if (cause instanceof TunnelRefusedException refused) {
+                var code = refused.getResponse().getCode();
+                if (code == 407) {
+                    return new ProxyAuthenticationException(proxyAuthenticationMessage(), cause);
+                }
+                return new IOException(
+                    "The proxy " + (proxyAddress == null ? "(system proxy)" : proxyAddress) + " refused the tunnel to " + request.uri().getHost() + " with HTTP status " + code,
+                    cause
+                );
             }
+        }
+        // the core rejects a host forbidden by kestra.tasks.http.allowed-list/denied-list with an IllegalArgumentException: it never succeeds on retry
+        if (e instanceof IllegalArgumentException) {
+            return new NonRetryableIOException(e.getMessage(), e);
         }
         return e.getCause() instanceof IOException io ? io : new IOException(e.getMessage(), e);
     }

@@ -96,10 +96,6 @@ public abstract class AbstractAirbyteCloud extends Task {
 
     /** An Airbyte SDK client with the HTTP adapter it owns, to close once the calls are done. */
     public record CloudClient(Airbyte airbyte, Closeable adapter) implements AutoCloseable {
-        public static CloudClient of(Airbyte airbyte) {
-            return new CloudClient(airbyte, null);
-        }
-
         @Override
         public void close() throws IOException {
             if (adapter != null) {
@@ -181,16 +177,16 @@ public abstract class AbstractAirbyteCloud extends Task {
             try {
                 return retry
                     .run(
-                        // transport errors are retried, except a rejected proxy login: it will be rejected again
+                        // transport errors are retried, except those a retry cannot fix (rejected proxy login, forbidden host)
                         (httpResponse, error) -> error != null
-                            ? !(error instanceof ProxyAuthenticationException)
+                            ? !(error instanceof NonRetryableIOException)
                             : httpResponse.statusCode() == 408
                                 || httpResponse.statusCode() == 425
                                 || httpResponse.statusCode() == 429
                                 || (httpResponse.statusCode() >= 500 && httpResponse.statusCode() != 501),
                         () -> delegate.send(request)
                     );
-            } catch (ProxyAuthenticationException e) {
+            } catch (NonRetryableIOException e) {
                 throw e;
             } catch (Exception e) {
                 throw new IOException(e);
