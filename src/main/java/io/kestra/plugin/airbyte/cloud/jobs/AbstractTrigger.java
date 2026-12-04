@@ -41,6 +41,7 @@ import io.kestra.core.utils.Await;
 import io.kestra.plugin.airbyte.ConnectionSnapshots;
 import io.kestra.plugin.airbyte.StreamAssets;
 import io.kestra.plugin.airbyte.cloud.AbstractAirbyteCloud;
+import io.kestra.plugin.airbyte.cloud.AirbyteCloudApiException;
 import io.kestra.plugin.airbyte.cloud.CloudSnapshots;
 import io.kestra.plugin.airbyte.models.ConnectionSnapshot;
 import io.kestra.plugin.airbyte.models.ConnectionSummary;
@@ -183,7 +184,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
             }
             var createJobRequest = new JobCreateRequest(rConnectionId, this.syncType());
 
-            var createJobResponse = client.jobs().createJob(createJobRequest);
+            var createJobResponse = callApi(() -> client.jobs().createJob(createJobRequest));
             this.validate(createJobResponse.rawResponse());
 
             createJob = Job.of(createJobResponse.jobResponse().orElseThrow(() -> new IllegalStateException("Airbyte Cloud returned no job when creating it.")));
@@ -205,7 +206,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
         JobResponse finalJobResponse = Await.until(
             throwSupplier(() ->
             {
-                GetJobResponse job = client.jobs().getJob(getJobRequest);
+                GetJobResponse job = callApi(() -> client.jobs().getJob(getJobRequest));
                 this.validate(job.rawResponse());
 
                 // ended
@@ -273,7 +274,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
                 runContext.logger().warn("The checkpointed job {} no longer exists in Airbyte Cloud, a new job is created", jobId);
                 return Optional.empty();
             }
-            throw e;
+            throw new AirbyteCloudApiException(e);
         }
         this.validate(response.rawResponse());
 
@@ -285,6 +286,14 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
             return Optional.empty();
         }
         return Optional.of(job);
+    }
+
+    private static <T> T callApi(Callable<T> call) throws Exception {
+        try {
+            return call.call();
+        } catch (SDKError e) {
+            throw new AirbyteCloudApiException(e);
+        }
     }
 
     private void track(RunContext runContext, Long jobId) {
@@ -314,7 +323,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
             }
             runContext.logger().info("Cancelled Airbyte Cloud job {}", jobId);
         } catch (Exception e) {
-            runContext.logger().warn("Could not cancel Airbyte Cloud job {}: {}", jobId, e.getMessage());
+            runContext.logger().warn("Could not cancel Airbyte Cloud job {}: {}", jobId, AirbyteCloudApiException.describe(e));
         }
     }
 
@@ -364,7 +373,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
         } catch (Exception e) {
             runContext.logger().warn(
                 "Unable to read connection {} from Airbyte Cloud, continuing without connection snapshot, job link and assets: {}. Check that the credentials can read connections",
-                rConnectionId, e.getMessage()
+                rConnectionId, AirbyteCloudApiException.describe(e)
             );
             return Optional.empty();
         }
@@ -396,7 +405,7 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
         } catch (Exception e) {
             runContext.logger().warn(
                 "Could not read the Airbyte Cloud {} {} (the SDK may not recognise this connector's configuration); continuing without {} details: {}",
-                kind, id, kind, e.getMessage()
+                kind, id, kind, AirbyteCloudApiException.describe(e)
             );
             return null;
         }
