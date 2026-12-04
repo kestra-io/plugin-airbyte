@@ -35,6 +35,8 @@ import io.kestra.core.runners.RunContext;
  * It does not retry: retries stay in {@link AbstractAirbyteCloud.CustomHttpClient}.
  */
 public class KestraHttpClientAdapter implements HTTPClient, Closeable {
+    static final int MAX_BODY_BYTES = 10 * 1024 * 1024;
+
     private final HttpClient client;
     private final String proxyAddress;
 
@@ -100,7 +102,11 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                 kestraRequest, response ->
                 {
                     try {
-                        var body = response.getBody() == null ? new byte[0] : response.getBody().readAllBytes();
+                        // bounded read: the endpoints (the token URL included) are flow-controlled, so the body size is not trusted, with or without a Content-Length
+                        var body = response.getBody() == null ? new byte[0] : response.getBody().readNBytes(MAX_BODY_BYTES + 1);
+                        if (body.length > MAX_BODY_BYTES) {
+                            throw new UncheckedIOException(new NonRetryableIOException("Response from " + request.uri().getHost() + " exceeds " + MAX_BODY_BYTES / (1024 * 1024) + " MB"));
+                        }
                         result.set(new BufferedResponse(response.getStatus().getCode(), request, response.getHeaders(), new ByteArrayInputStream(body)));
                     } catch (IOException e) {
                         throw new UncheckedIOException(e);

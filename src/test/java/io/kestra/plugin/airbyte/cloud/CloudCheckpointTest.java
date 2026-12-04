@@ -68,12 +68,14 @@ class CloudCheckpointTest {
         // the compat client needs the RunContext of the run, which only exists when the task asks for the client
         Mockito.doAnswer(invocation ->
         {
+            var adapter = Mockito.spy(new KestraHttpClientAdapter(invocation.getArgument(0), null));
+            closeables.add(adapter);
             var snapshotClient = Airbyte.builder()
-                .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient(new KestraHttpClientAdapter(invocation.getArgument(0), null)))
+                .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient(adapter))
                 .serverURL("%s/v1".formatted(wiremock.getHttpBaseUrl()))
                 .security(new Security().withBearerAuth("token"))
                 .build();
-            return new AbstractAirbyteCloud.CloudClient(snapshotClient, closeable());
+            return new AbstractAirbyteCloud.CloudClient(snapshotClient, adapter);
         }).when(task).snapshotClient(Mockito.any());
         return task;
     }

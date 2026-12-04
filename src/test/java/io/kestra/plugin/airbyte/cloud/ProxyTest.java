@@ -220,4 +220,34 @@ class ProxyTest {
             assertThat(proxy.connects(), is(2));
         }
     }
+
+    @Test
+    void oversizedBodyWithAContentLengthFailsWithoutRetry(WireMockRuntimeInfo wiremock) throws Exception {
+        stubFor(get(urlPathEqualTo("/v1/jobs/big")).willReturn(aResponse().withStatus(200).withBody(new byte[KestraHttpClientAdapter.MAX_BODY_BYTES + 1])));
+
+        assertOversizedBodyIsNotRetried(wiremock);
+    }
+
+    @Test
+    void oversizedChunkedBodyFailsWithoutRetry(WireMockRuntimeInfo wiremock) throws Exception {
+        stubFor(
+            get(urlPathEqualTo("/v1/jobs/big")).willReturn(
+                aResponse().withStatus(200).withBody(new byte[KestraHttpClientAdapter.MAX_BODY_BYTES + 1]).withChunkedDribbleDelay(4, 0)
+            )
+        );
+
+        assertOversizedBodyIsNotRetried(wiremock);
+    }
+
+    private void assertOversizedBodyIsNotRetried(WireMockRuntimeInfo wiremock) throws Exception {
+        var runContext = runContextFactory.of(Map.of());
+        try (var adapter = new KestraHttpClientAdapter(runContext, null)) {
+            var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
+
+            var e = assertThrows(NonRetryableIOException.class, () -> client.send(HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/big")).GET().build()));
+
+            assertThat(e.getMessage(), is("Response from localhost exceeds 10 MB"));
+            verify(1, getRequestedFor(urlPathEqualTo("/v1/jobs/big")));
+        }
+    }
 }
