@@ -89,7 +89,7 @@ public abstract class AbstractAirbyteCloud extends Task {
         description = """
             Proxy used for every Airbyte Cloud call, including the client-credentials token call. Set `type: HTTP` with `address` and `port`; `username` and `password` are optional but must be set together. \
             `SOCKS` is not supported. Without this property the system proxy applies when `kestra.tasks.http.use-system-proxy` is enabled. \
-            Calls are now subject to `kestra.tasks.http.allowed-list` and `denied-list`: a restrictive allowed list must include `api.airbyte.com` and the token URL."""
+            Calls are subject to `kestra.tasks.http.allowed-list` and `denied-list`: a restrictive allowed list must include `api.airbyte.com` and the token URL."""
     )
     @PluginProperty(group = "connection")
     private ProxyConfiguration proxy;

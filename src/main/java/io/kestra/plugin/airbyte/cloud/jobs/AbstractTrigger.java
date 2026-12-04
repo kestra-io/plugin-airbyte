@@ -337,14 +337,22 @@ public abstract class AbstractTrigger extends AbstractAirbyteCloud implements Ru
             return Optional.empty();
         }
 
-        var snapshot = fetchSnapshot(runContext, rConnectionId, cloudClient.airbyte());
         try {
-            cloudClient.close();
+            return fetchSnapshot(runContext, rConnectionId, cloudClient.airbyte());
         } catch (Exception e) {
-            // best effort: the snapshot is already read
-            runContext.logger().debug("Unable to close the Airbyte Cloud HTTP client: {}", e.getMessage());
+            // a snapshot is best effort: whatever fails while reading or mapping it must not fail the task
+            runContext.logger().warn(
+                "Unable to read connection {} from Airbyte Cloud, continuing without connection snapshot, job link and assets: {}",
+                rConnectionId, e.getMessage()
+            );
+            return Optional.empty();
+        } finally {
+            try {
+                cloudClient.close();
+            } catch (Exception e) {
+                runContext.logger().debug("Unable to close the Airbyte Cloud HTTP client: {}", e.getMessage());
+            }
         }
-        return snapshot;
     }
 
     private Optional<ConnectionSnapshot> fetchSnapshot(RunContext runContext, String rConnectionId, Airbyte client) {

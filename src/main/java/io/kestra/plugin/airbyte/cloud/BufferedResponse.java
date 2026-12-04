@@ -12,10 +12,6 @@ import javax.net.ssl.SSLSession;
 
 /** A fully read response, so callers can rewrite the body and the SDK still gets a plain {@code HttpResponse<InputStream>}. */
 record BufferedResponse(int statusCode, HttpRequest request, HttpHeaders headers, InputStream body) implements HttpResponse<InputStream> {
-    BufferedResponse withBody(InputStream newBody) {
-        return new BufferedResponse(statusCode, request, headers, newBody);
-    }
-
     @Override
     public Optional<HttpResponse<InputStream>> previousResponse() {
         return Optional.empty();

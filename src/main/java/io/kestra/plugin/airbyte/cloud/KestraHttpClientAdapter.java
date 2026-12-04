@@ -18,8 +18,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.apache.hc.client5.http.impl.TunnelRefusedException;
-
 import com.airbyte.api.utils.HTTPClient;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
@@ -112,7 +110,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
         } catch (HttpClientException | IllegalVariableEvaluationException e) {
             throw new IOException(e.getMessage(), e);
         } catch (RuntimeException e) {
-            throw asIOException(e, request);
+            throw asIOException(e);
         }
 
         if (result.get() == null) {
@@ -120,7 +118,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
         }
 
         var response = result.get();
-        // Only a proxy sends Proxy-Authenticate: depending on the target and the core client, a refused CONNECT can surface as a 407 response instead of an exception
+        // The core client returns a proxy's refusal of the CONNECT as a response. Only a proxy sends Proxy-Authenticate, so that 407 is a credentials problem a retry cannot fix
         if (response.statusCode() == 407 && response.headers().firstValue("Proxy-Authenticate").isPresent()) {
             throw new ProxyAuthenticationException(proxyAuthenticationMessage());
         }
@@ -133,20 +131,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
             : "Proxy authentication failed (407) for " + proxyAddress + ", check proxy.username and proxy.password";
     }
 
-    private IOException asIOException(RuntimeException e, HttpRequest request) {
-        for (Throwable cause = e; cause != null; cause = cause.getCause()) {
-            // the proxy answered the CONNECT with a non-2xx status: only a 407 is a credentials problem, 403/502/503... may be transient
-            if (cause instanceof TunnelRefusedException refused) {
-                var code = refused.getResponse().getCode();
-                if (code == 407) {
-                    return new ProxyAuthenticationException(proxyAuthenticationMessage(), cause);
-                }
-                return new IOException(
-                    "The proxy " + (proxyAddress == null ? "(system proxy)" : proxyAddress) + " refused the tunnel to " + request.uri().getHost() + " with HTTP status " + code,
-                    cause
-                );
-            }
-        }
+    private IOException asIOException(RuntimeException e) {
         // the core rejects a host forbidden by kestra.tasks.http.allowed-list/denied-list with an IllegalArgumentException: it never succeeds on retry
         if (e instanceof IllegalArgumentException) {
             return new NonRetryableIOException(e.getMessage(), e);

@@ -48,15 +48,16 @@ final class ConnectProxy implements AutoCloseable {
     private final AtomicInteger rejections = new AtomicInteger();
     private final List<String> forwarded = new CopyOnWriteArrayList<>();
 
-    private final int connectStatus;
+    private final int[] connectStatuses;
+    private final AtomicInteger connects = new AtomicInteger();
 
     ConnectProxy() throws IOException {
         this(0);
     }
 
-    /** @param connectStatus HTTP status answered to an authenticated CONNECT, 0 to drop the tunnel without an answer */
-    ConnectProxy(int connectStatus) throws IOException {
-        this.connectStatus = connectStatus;
+    /** @param connectStatuses HTTP status answered to the 1st, 2nd... authenticated CONNECT (the last one repeats), 0 to drop the tunnel without an answer */
+    ConnectProxy(int... connectStatuses) throws IOException {
+        this.connectStatuses = connectStatuses;
         this.server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         var acceptor = new Thread(() ->
         {
@@ -77,6 +78,11 @@ final class ConnectProxy implements AutoCloseable {
 
     int port() {
         return server.getLocalPort();
+    }
+
+    /** Authenticated CONNECTs received so far. */
+    int connects() {
+        return connects.get();
     }
 
     /** Requests answered with a 407 so far. */
@@ -139,6 +145,7 @@ final class ConnectProxy implements AutoCloseable {
                     connectTarget.set(parts[1]);
                     connectAuth.set(proxyAuth);
                     connected.countDown();
+                    var connectStatus = connectStatuses[Math.min(connects.getAndIncrement(), connectStatuses.length - 1)];
                     if (connectStatus != 0) {
                         out.write(("HTTP/1.1 " + connectStatus + " Refused\r\nContent-Length: 0\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
                         out.flush();

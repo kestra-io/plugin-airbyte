@@ -294,6 +294,25 @@ class CloudRunTest {
     }
 
     @Test
+    void a_snapshot_mapping_failure_does_not_fail_the_task_and_still_closes_the_client(WireMockRuntimeInfo wiremock) throws Exception {
+        stubJob(55, "succeeded");
+        stubSnapshot();
+        var task = task(wiremock);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        try (var snapshots = Mockito.mockStatic(CloudSnapshots.class)) {
+            snapshots.when(() -> CloudSnapshots.toSnapshot(Mockito.any(), Mockito.any(), Mockito.any())).thenThrow(new IllegalStateException("cannot map"));
+
+            var out = task.run(runContext);
+
+            assertThat(out.getJob().getRowsSynced(), is(20L));
+            assertThat(out.getConnection(), nullValue());
+        }
+        assertThat(closeables.size(), is(2));
+        assertAllClosed();
+    }
+
+    @Test
     void forbidden_snapshot_only_warns_and_the_task_continues(WireMockRuntimeInfo wiremock) throws Exception {
         stubJob(53, "succeeded");
         stubFor(get(urlPathMatching("/v1/(connections|sources|destinations)/.*")).willReturn(forbidden().withBody("{\"message\":\"forbidden\"}")));

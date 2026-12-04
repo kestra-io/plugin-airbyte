@@ -208,18 +208,16 @@ class ProxyTest {
     }
 
     @Test
-    void aTunnelRefusedForAnotherReasonThanCredentialsIsRetryable() throws Exception {
+    void aTransientProxyRefusalIsRetriedButAForbiddenOneIsNot() throws Exception {
         var runContext = runContextFactory.of(Map.of());
-        try (var proxy = new ConnectProxy(503); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "s3cret"))) {
-            // Apache surfaces a refused CONNECT either as an exception or as the proxy's own response, depending on timing:
-            // both must stay retryable, a 503 response being retried by CustomHttpClient
-            try {
-                assertThat(adapter.send(HttpRequest.newBuilder(URI.create("https://api.airbyte.test/v1/jobs/1")).GET().build()).statusCode(), is(503));
-            } catch (IOException e) {
-                assertThat(e instanceof NonRetryableIOException, is(false));
-                assertThat(e.getMessage(), containsString("HTTP status 503"));
-                assertThat(e.getMessage(), containsString("127.0.0.1:" + proxy.port()));
-            }
+        // the proxy refuses the first CONNECT with a 503 (retried), then with a 403 (an ACL: returned as is)
+        try (var proxy = new ConnectProxy(503, 403); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "s3cret"))) {
+            var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
+
+            var response = client.send(HttpRequest.newBuilder(URI.create("https://api.airbyte.test/v1/jobs/1")).GET().build());
+
+            assertThat(response.statusCode(), is(403));
+            assertThat(proxy.connects(), is(2));
         }
     }
 }
