@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
@@ -44,6 +45,7 @@ final class ConnectProxy implements AutoCloseable {
     private final AtomicReference<String> connectTarget = new AtomicReference<>();
     private final AtomicReference<String> connectAuth = new AtomicReference<>();
     private final CountDownLatch connected = new CountDownLatch(1);
+    private final AtomicInteger rejections = new AtomicInteger();
     private final List<String> forwarded = new CopyOnWriteArrayList<>();
 
     ConnectProxy() throws IOException {
@@ -67,6 +69,11 @@ final class ConnectProxy implements AutoCloseable {
 
     int port() {
         return server.getLocalPort();
+    }
+
+    /** Requests answered with a 407 so far. */
+    int rejections() {
+        return rejections.get();
     }
 
     /** Authenticated plain requests forwarded so far, as "METHOD path". */
@@ -113,6 +120,7 @@ final class ConnectProxy implements AutoCloseable {
                 }
 
                 if (!EXPECTED_AUTH.equals(proxyAuth)) {
+                    rejections.incrementAndGet();
                     out.write("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
                     out.flush();
                     continue;

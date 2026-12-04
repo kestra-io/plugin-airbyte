@@ -181,12 +181,17 @@ public abstract class AbstractAirbyteCloud extends Task {
             try {
                 return retry
                     .run(
-                        (httpResponse) -> httpResponse.statusCode() == 408
-                            || httpResponse.statusCode() == 425
-                            || httpResponse.statusCode() == 429
-                            || (httpResponse.statusCode() >= 500 && httpResponse.statusCode() != 501),
+                        // transport errors are retried, except a rejected proxy login: it will be rejected again
+                        (httpResponse, error) -> error != null
+                            ? !(error instanceof ProxyAuthenticationException)
+                            : httpResponse.statusCode() == 408
+                                || httpResponse.statusCode() == 425
+                                || httpResponse.statusCode() == 429
+                                || (httpResponse.statusCode() >= 500 && httpResponse.statusCode() != 501),
                         () -> delegate.send(request)
                     );
+            } catch (ProxyAuthenticationException e) {
+                throw e;
             } catch (Exception e) {
                 throw new IOException(e);
             }

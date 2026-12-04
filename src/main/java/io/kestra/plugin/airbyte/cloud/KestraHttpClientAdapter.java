@@ -119,7 +119,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
         var response = result.get();
         // Only a proxy sends Proxy-Authenticate: depending on the target and the core client, a refused CONNECT can surface as a 407 response instead of an exception
         if (proxyAddress != null && response.statusCode() == 407 && response.headers().firstValue("Proxy-Authenticate").isPresent()) {
-            throw new IOException(proxyAuthenticationMessage());
+            throw new ProxyAuthenticationException(proxyAuthenticationMessage());
         }
         return response;
     }
@@ -132,7 +132,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
             // the proxy refused the CONNECT tunnel, typically a 407 because of wrong credentials
             if (cause.getClass().getSimpleName().equals("TunnelRefusedException")) {
-                return new IOException(proxyAuthenticationMessage(), cause);
+                return new ProxyAuthenticationException(proxyAuthenticationMessage(), cause);
             }
         }
         return e.getCause() instanceof IOException io ? io : new IOException(e.getMessage(), e);

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -84,6 +85,23 @@ class ProxyTest {
 
             assertThat(e.getMessage(), containsString("Proxy authentication failed (407)"));
             assertThat(proxy.forwarded(), is(List.of()));
+        }
+    }
+
+    @Test
+    void rejectedProxyLoginIsNotRetried(WireMockRuntimeInfo wiremock) throws Exception {
+        var runContext = runContextFactory.of(Map.of());
+        try (var proxy = new ConnectProxy(); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "wrong"))) {
+            var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
+            var request = HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/123")).GET().build();
+
+            var start = System.nanoTime();
+            var e = assertThrows(ProxyAuthenticationException.class, () -> client.send(request));
+
+            assertThat(e.getMessage(), containsString("Proxy authentication failed (407)"));
+            assertThat(Duration.ofNanos(System.nanoTime() - start).compareTo(Duration.ofSeconds(5)) < 0, is(true));
+            // Apache's challenge round trip (no credentials, then credentials) is one attempt: a retry would add two more
+            assertThat(proxy.rejections(), is(2));
         }
     }
 
