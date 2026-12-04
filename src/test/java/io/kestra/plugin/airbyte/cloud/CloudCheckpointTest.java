@@ -29,6 +29,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @KestraTest
 @WireMockTest
@@ -133,6 +134,20 @@ class CloudCheckpointTest {
         stubFor(post(urlPathEqualTo("/v1/jobs")).willReturn(okJson(job(124, "pending", "sync"))));
 
         assertThat(task.run(runContext).getJob().getJobId(), is(124L));
+    }
+
+    @Test
+    void aCheckpointLookupErrorOtherThanNotFoundFailsWithTheReason(WireMockRuntimeInfo wiremock) throws Exception {
+        var task = task(wiremock);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        runContext.checkpoints().set(CHECKPOINT_KEY, "123");
+        stubFor(get(urlPathEqualTo("/v1/jobs/123")).willReturn(forbidden().withBody("{\"message\":\"no access\"}")));
+
+        var thrown = assertThrows(AirbyteCloudApiException.class, () -> task.run(runContext));
+
+        assertThat(thrown.getMessage(), is("Airbyte Cloud API error 403 on GET /v1/jobs/123: {\"message\":\"no access\"}"));
+        assertThat(thrown.getStatusCode(), is(403));
+        verify(0, postRequestedFor(urlPathEqualTo("/v1/jobs")));
     }
 
     @Test

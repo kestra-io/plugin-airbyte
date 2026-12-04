@@ -39,11 +39,14 @@ import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @KestraTest
@@ -315,6 +318,48 @@ class CloudRunTest {
     }
 
     @Test
+    void a_rejected_job_creation_fails_with_the_status_operation_and_body(WireMockRuntimeInfo wiremock) throws Exception {
+        stubFor(
+            post(urlPathEqualTo("/v1/jobs"))
+                .willReturn(unauthorized().withBody("{\"errorId\":\"e-401\",\"message\":\"Invalid token\"}"))
+        );
+
+        var task = task(wiremock);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var thrown = assertThrows(Exception.class, () -> task.run(runContext));
+
+        assertThat(thrown.getMessage(), is("Airbyte Cloud API error 401 on POST /v1/jobs: {\"errorId\":\"e-401\",\"message\":\"Invalid token\"}"));
+        assertThat(((AirbyteCloudApiException) thrown).getStatusCode(), is(401));
+        assertAllClosed();
+    }
+
+    @Test
+    void a_failed_status_poll_fails_with_the_status_operation_and_body(WireMockRuntimeInfo wiremock) throws Exception {
+        stubFor(post(urlPathEqualTo("/v1/jobs")).willReturn(okJson(job(57, "pending"))));
+        stubFor(get(urlPathEqualTo("/v1/jobs/57")).willReturn(notFound().withBody("{\"message\":\"Job not found\"}")));
+        stubSnapshot();
+
+        var task = task(wiremock);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var thrown = assertThrows(Exception.class, () -> task.run(runContext));
+
+        assertThat(thrown.getMessage(), is("Airbyte Cloud API error 404 on GET /v1/jobs/57: {\"message\":\"Job not found\"}"));
+    }
+
+    @Test
+    void a_long_error_body_is_truncated(WireMockRuntimeInfo wiremock) throws Exception {
+        stubFor(post(urlPathEqualTo("/v1/jobs")).willReturn(badRequest().withBody("x".repeat(5000))));
+
+        var task = task(wiremock);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+        var thrown = assertThrows(Exception.class, () -> task.run(runContext));
+
+        assertThat(thrown.getMessage(), startsWith("Airbyte Cloud API error 400 on POST /v1/jobs: xxx"));
+        assertThat(thrown.getMessage(), endsWith("... (5000 bytes)"));
+        assertThat(thrown.getMessage().length(), lessThan(1100));
+    }
+
+    @Test
     void forbidden_snapshot_only_warns_and_the_task_continues(WireMockRuntimeInfo wiremock) throws Exception {
         stubJob(53, "succeeded");
         stubFor(get(urlPathMatching("/v1/(connections|sources|destinations)/.*")).willReturn(forbidden().withBody("{\"message\":\"forbidden\"}")));
@@ -336,6 +381,7 @@ class CloudRunTest {
             1
         );
         assertThat(warnings, hasSize(1));
+        assertThat(warnings.getFirst().getMessage(), containsString("Airbyte Cloud API error 403 on GET /v1/connections/" + CONNECTION_ID + ": {\"message\":\"forbidden\"}"));
         verify(exactly(1), getRequestedFor(urlPathMatching("/v1/connections/.*")));
         verify(exactly(0), getRequestedFor(urlPathMatching("/v1/(sources|destinations)/.*")));
     }
