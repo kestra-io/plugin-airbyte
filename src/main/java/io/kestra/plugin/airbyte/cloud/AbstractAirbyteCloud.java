@@ -8,7 +8,6 @@ import java.net.URISyntaxException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -21,11 +20,11 @@ import com.airbyte.api.models.shared.Security;
 import com.airbyte.api.utils.HTTPClient;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.Task;
-import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.core.utils.RetryUtils;
@@ -105,24 +104,32 @@ public abstract class AbstractAirbyteCloud extends Task {
     }
 
     protected CloudClient client(RunContext runContext) throws Exception {
-        return client(runContext, (adapter) -> new CustomHttpClient(runContext, adapter));
+        return client(runContext, (adapter) -> new CustomHttpClient(runContext, adapter), true);
     }
 
     /**
      * Single-attempt client for best-effort calls that must not wait behind the 5-minute retry loop of {@link CustomHttpClient}.
      */
     protected CloudClient snapshotClient(RunContext runContext) throws Exception {
-        return client(runContext, ConnectionCompatHttpClient::new);
+        return client(runContext, ConnectionCompatHttpClient::new, false);
     }
 
-    private CloudClient client(RunContext runContext, Function<HTTPClient, HTTPClient> decorator) throws Exception {
-        var adapter = new KestraHttpClientAdapter(runContext, this.proxy);
+    private CloudClient client(RunContext runContext, Function<HTTPClient, HTTPClient> decorator, boolean retryTransportFailures) throws Exception {
+        var adapter = new KestraHttpClientAdapter(runContext, this.proxy, retryTransportFailures, tokenCallUrl(runContext));
         try {
             return new CloudClient(build(runContext, decorator.apply(adapter)), adapter);
         } catch (Exception e) {
             adapter.close();
             throw e;
         }
+    }
+
+    /** The client-credentials token call is the only POST that is safe to repeat, so the adapter retries it on a transport failure. */
+    private String tokenCallUrl(RunContext runContext) throws IllegalVariableEvaluationException {
+        if (this.clientId == null || this.clientSecret == null) {
+            return null;
+        }
+        return runContext.render(this.tokenURL).as(String.class).orElse(DEFAULT_TOKEN_URL);
     }
 
     private Airbyte build(RunContext runContext, HTTPClient httpClient) throws Exception {
@@ -161,13 +168,7 @@ public abstract class AbstractAirbyteCloud extends Task {
             this.delegate = delegate;
             retry = RetryUtils
                 .of(
-                    Exponential.builder()
-                        .delayFactor(2.0)
-                        .interval(Duration.ofSeconds(1))
-                        .maxInterval(Duration.ofSeconds(15))
-                        .maxAttempts(-1)
-                        .maxDuration(Duration.ofMinutes(5))
-                        .build(),
+                    KestraHttpClientAdapter.transportRetry(-1),
                     runContext.logger()
                 );
         }
@@ -177,13 +178,8 @@ public abstract class AbstractAirbyteCloud extends Task {
             try {
                 return retry
                     .run(
-                        // transport errors are retried, except those a retry cannot fix (rejected proxy login, forbidden host)
-                        (httpResponse, error) -> error != null
-                            ? !(error instanceof NonRetryableIOException)
-                            : httpResponse.statusCode() == 408
-                                || httpResponse.statusCode() == 425
-                                || httpResponse.statusCode() == 429
-                                || (httpResponse.statusCode() >= 500 && httpResponse.statusCode() != 501),
+                        // only status codes are replayed here: transport failures are retried by the Kestra HTTP client configuration
+                        (httpResponse, error) -> error == null && isRetryableStatus(httpResponse.statusCode()),
                         () -> delegate.send(request)
                     );
             } catch (NonRetryableIOException e) {
@@ -191,6 +187,13 @@ public abstract class AbstractAirbyteCloud extends Task {
             } catch (Exception e) {
                 throw new IOException(e);
             }
+        }
+
+        private static boolean isRetryableStatus(int statusCode) {
+            return statusCode == 408
+                || statusCode == 425
+                || statusCode == 429
+                || (statusCode >= 500 && statusCode != 501);
         }
     }
 
