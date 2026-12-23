@@ -5,14 +5,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
+import java.net.ConnectException;
 import java.net.Proxy;
-import java.net.SocketTimeoutException;
+import java.net.SocketException;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
@@ -20,6 +21,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+
+import javax.net.ssl.SSLException;
+
+import org.apache.hc.core5.http.NoHttpResponseException;
 
 import com.airbyte.api.utils.HTTPClient;
 
@@ -58,7 +64,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                     // core retries GET/HEAD transport failures, and a refused connection for any method
                     .retry(
                         retryTransportFailures
-                            ? transportRetry(-1)
+                            ? transportRetry(-1, RETRY_WINDOW)
                             : Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(2)).maxAttempts(1).build()
                     )
                     // status codes stay in the plugin's own loop: with allowFailed set, the client does not raise them
@@ -67,18 +73,14 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                     .build()
             )
             .build();
-        this.transportFallbackRetry = retryTransportFailures ? RetryUtils.of(transportRetry(-1), runContext.logger()) : null;
+        this.transportFallbackRetry = retryTransportFailures ? RetryUtils.of(transportRetry(-1, RETRY_WINDOW), runContext.logger()) : null;
     }
 
-    /** Five minutes in production. A test shortens it, so a permanently failing call does not wait the full window out. */
-    private static Duration retryWindow = Duration.ofMinutes(5);
-
-    static void retryWindowForTests(Duration window) {
-        retryWindow = window;
-    }
+    /** A transport failure that outlasts this window fails the task, as it did while the retry loop sat in the task itself. */
+    static final Duration RETRY_WINDOW = Duration.ofMinutes(5);
 
     /** The transport retry policy shared with {@link AbstractAirbyteCloud.CustomHttpClient}: 1s doubling to 15s, capped at the retry window. */
-    static Exponential transportRetry(int maxAttempts) {
+    static Exponential transportRetry(int maxAttempts, Duration retryWindow) {
         return Exponential.builder()
             .interval(Duration.ofSeconds(1))
             .maxInterval(Duration.ofSeconds(15))
@@ -129,12 +131,12 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
             return sendOnce(request);
         }
 
+        Predicate<Throwable> repeatable = tokenCall
+            ? KestraHttpClientAdapter::isRepeatableTokenCallFailure
+            : KestraHttpClientAdapter::isRepeatableTransportFailure;
         try {
             return transportFallbackRetry.run(
-                // core covers a refused or reset connection for a read method, not a connect or read timeout nor a DNS
-                // failure; the token call is a POST that is safe to repeat, so it is retried whatever the failure
-                (httpResponse, error) -> error != null
-                    && (readOnly ? isUncoveredTransportFailure(error) : isRepeatableFailure(error)),
+                (httpResponse, error) -> error != null && repeatable.test(error),
                 () -> sendOnce(request)
             );
         } catch (Exception e) {
@@ -159,21 +161,50 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
     }
 
     /**
-     * Core retries a refused or reset connection only, so a connect or read timeout or a DNS failure would stop being
-     * retried for a read method. The core client surfaces a read timeout as {@link SocketTimeoutException}.
+     * A transport failure the fallback retry can still fix on a read method. Core retries a refused or reset connection
+     * for GET/HEAD itself, so this covers what it leaves alone: a connect or read timeout (InterruptedIOException, which
+     * is also what Apache's connect timeout is), a DNS failure, and a peer that closes the connection without answering
+     * (Apache's NoHttpResponseException).
      */
-    static boolean isUncoveredTransportFailure(Throwable error) {
-        for (var cause = error; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
-            if (cause instanceof SocketTimeoutException || cause instanceof HttpTimeoutException || cause instanceof UnknownHostException) {
+    static boolean isRepeatableTransportFailure(Throwable error) {
+        return matches(error, InterruptedIOException.class, UnknownHostException.class, NoHttpResponseException.class);
+    }
+
+    /**
+     * The same for the client-credentials token call: it is a POST, which core does not retry on a transport failure, so
+     * a refused or reset connection counts too.
+     */
+    static boolean isRepeatableTokenCallFailure(Throwable error) {
+        return matches(
+            error,
+            InterruptedIOException.class,
+            UnknownHostException.class,
+            NoHttpResponseException.class,
+            ConnectException.class,
+            SocketException.class
+        );
+    }
+
+    /** A handshake or certificate failure never fixes itself, and neither does a rejected proxy login, whatever wraps it. */
+    private static boolean matches(Throwable error, Class<?>... repeatable) {
+        if (hasCause(error, NonRetryableIOException.class) || hasCause(error, SSLException.class)) {
+            return false;
+        }
+        for (var type : repeatable) {
+            if (hasCause(error, type)) {
                 return true;
             }
         }
         return false;
     }
 
-    /** Any transport failure a retry can still fix: a rejected proxy login and a forbidden host never can. */
-    static boolean isRepeatableFailure(Throwable error) {
-        return error instanceof IOException && !(error instanceof NonRetryableIOException);
+    private static boolean hasCause(Throwable error, Class<?> type) {
+        for (var cause = error; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private HttpResponse<InputStream> sendOnce(HttpRequest request) throws IOException, InterruptedException, URISyntaxException {

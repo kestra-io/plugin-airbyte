@@ -97,6 +97,37 @@ class RetryPolicyTest {
     }
 
     @Test
+    void aReadClosedWithNoResponseIsRetried(WireMockRuntimeInfo wiremock) throws Exception {
+        // the peer closes the connection without answering: core surfaces Apache's NoHttpResponseException, and nothing
+        // in the client retries it for a read method
+        wiremock.getWireMock().register(
+            get(urlPathEqualTo("/v1/jobs/4")).inScenario("empty")
+                .whenScenarioStateIs(Scenario.STARTED)
+                .willReturn(aResponse().withFault(Fault.EMPTY_RESPONSE))
+                .willSetStateTo("second")
+        );
+        wiremock.getWireMock().register(
+            get(urlPathEqualTo("/v1/jobs/4")).inScenario("empty")
+                .whenScenarioStateIs("second")
+                .willReturn(aResponse().withFault(Fault.EMPTY_RESPONSE))
+                .willSetStateTo("ok")
+        );
+        wiremock.getWireMock().register(
+            get(urlPathEqualTo("/v1/jobs/4")).inScenario("empty")
+                .whenScenarioStateIs("ok")
+                .willReturn(aResponse().withStatus(200).withBody("{}"))
+        );
+
+        var runContext = runContextFactory.of(Map.of());
+        try (var adapter = new KestraHttpClientAdapter(runContext, null, true, null)) {
+            var response = adapter.send(HttpRequest.newBuilder(URI.create("%s/v1/jobs/4".formatted(wiremock.getHttpBaseUrl()))).GET().build());
+
+            assertThat(response.statusCode(), is(200));
+            verify(3, getRequestedFor(urlPathEqualTo("/v1/jobs/4")));
+        }
+    }
+
+    @Test
     void theTokenCallIsRetriedOnATransportFailure(WireMockRuntimeInfo wiremock) throws Exception {
         // the client-credentials token call is the only POST the SDK sends that is safe to repeat
         var tokenPath = "/v1/applications/token";
@@ -128,22 +159,40 @@ class RetryPolicyTest {
     }
 
     @Test
-    void shouldTreatAReadTimeoutAsATransportFailureCoreDoesNotRetry() {
-        // the core client surfaces a read timeout as a SocketTimeoutException, not as an HttpTimeoutException
-        assertThat(KestraHttpClientAdapter.isUncoveredTransportFailure(new java.net.SocketTimeoutException("Read timed out")), is(true));
-        assertThat(KestraHttpClientAdapter.isUncoveredTransportFailure(new java.net.http.HttpTimeoutException("request timed out")), is(true));
-        assertThat(KestraHttpClientAdapter.isUncoveredTransportFailure(new java.net.UnknownHostException("api.airbyte.com")), is(true));
-        assertThat(KestraHttpClientAdapter.isUncoveredTransportFailure(new IOException("wrapped", new java.net.SocketTimeoutException())), is(true));
-        // a refused or reset connection is what the client already retries for a read method
-        assertThat(KestraHttpClientAdapter.isUncoveredTransportFailure(new java.net.ConnectException("Connection refused")), is(false));
-        assertThat(KestraHttpClientAdapter.isUncoveredTransportFailure(new java.net.SocketException("Connection reset")), is(false));
+    void shouldRepeatAnyTransportFailureARetryCanFix() {
+        // core surfaces a read timeout as a SocketTimeoutException: core sends through Apache HttpClient, so java.net.http.HttpTimeoutException never appears
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new java.net.SocketTimeoutException("Read timed out")), is(true));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new java.net.UnknownHostException("api.airbyte.com")), is(true));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new IOException("wrapped", new java.net.SocketTimeoutException())), is(true));
+        // a peer that closes the connection without answering
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new IOException("No response", new org.apache.hc.core5.http.NoHttpResponseException("closed"))), is(true));
+        // a refused or reset connection is what the core client already retries for a read method
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new java.net.ConnectException("Connection refused")), is(false));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new java.net.SocketException("Connection reset")), is(false));
+        // a handshake or certificate failure never fixes itself
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new javax.net.ssl.SSLHandshakeException("PKIX path building failed")), is(false));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new IOException("wrapped", new javax.net.ssl.SSLHandshakeException("bad certificate"))), is(false));
+        // a rejected proxy login is never retried
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new NonRetryableIOException("Proxy authentication failed (407)")), is(false));
+    }
+
+    @Test
+    void shouldRepeatARefusedOrResetConnectionOnTheTokenCall() {
+        // the token call is a POST: core does not retry a transport failure there, and repeating it is safe
+        assertThat(KestraHttpClientAdapter.isRepeatableTokenCallFailure(new java.net.SocketException("Connection reset")), is(true));
+        assertThat(KestraHttpClientAdapter.isRepeatableTokenCallFailure(new java.net.ConnectException("Connection refused")), is(true));
+        assertThat(KestraHttpClientAdapter.isRepeatableTokenCallFailure(new IOException("wrapped", new java.net.SocketException("Connection reset"))), is(true));
+        assertThat(KestraHttpClientAdapter.isRepeatableTokenCallFailure(new java.net.SocketTimeoutException("Read timed out")), is(true));
+        // the same failures a retry cannot fix stay out
+        assertThat(KestraHttpClientAdapter.isRepeatableTokenCallFailure(new javax.net.ssl.SSLHandshakeException("PKIX path building failed")), is(false));
+        assertThat(KestraHttpClientAdapter.isRepeatableTokenCallFailure(new NonRetryableIOException("Proxy authentication failed (407)")), is(false));
     }
 
     @Test
     void shouldNotRepeatAFailureThatARetryCannotFix() {
-        assertThat(KestraHttpClientAdapter.isRepeatableFailure(new java.net.SocketException("Connection reset")), is(true));
-        assertThat(KestraHttpClientAdapter.isRepeatableFailure(new NonRetryableIOException("Proxy authentication failed (407)")), is(false));
-        assertThat(KestraHttpClientAdapter.isRepeatableFailure(new ProxyAuthenticationException("Proxy authentication failed (407)")), is(false));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new java.net.SocketTimeoutException("Read timed out")), is(true));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new NonRetryableIOException("Proxy authentication failed (407)")), is(false));
+        assertThat(KestraHttpClientAdapter.isRepeatableTransportFailure(new ProxyAuthenticationException("Proxy authentication failed (407)")), is(false));
     }
 
     @Test

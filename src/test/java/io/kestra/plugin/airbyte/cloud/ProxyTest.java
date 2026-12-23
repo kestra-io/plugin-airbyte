@@ -37,7 +37,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @WireMockTest
 class ProxyTest {
 
-
     private static final String JOB = """
         { "jobId": 123, "status": "running", "jobType": "sync", "connectionId": "e3b1ce92-547c-436f-b1e8-23b6936c12cd", "startTime": "2024-01-15T10:00:00Z" }
         """;
@@ -165,12 +164,9 @@ class ProxyTest {
 
     @Test
     void transportErrorIsAnIOException() throws Exception {
-        // a closed port never recovers: the window is shortened so the test does not wait the production five minutes out
-        KestraHttpClientAdapter.retryWindowForTests(Duration.ofSeconds(2));
-        try (var adapter = adapter(null)) {
+        // a closed port never recovers: this adapter is built with the transport retries off, so the test does not wait the production five minutes out
+        try (var adapter = new KestraHttpClientAdapter(runContextFactory.of(Map.of()), null, false, null)) {
             assertThrows(IOException.class, () -> adapter.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:1/v1/jobs")).GET().build()));
-        } finally {
-            KestraHttpClientAdapter.retryWindowForTests(Duration.ofMinutes(5));
         }
     }
 
