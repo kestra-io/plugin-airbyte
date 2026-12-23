@@ -168,7 +168,7 @@ public abstract class AbstractAirbyteCloud extends Task {
             this.delegate = delegate;
             retry = RetryUtils
                 .of(
-                    KestraHttpClientAdapter.transportRetry(-1, KestraHttpClientAdapter.RETRY_WINDOW),
+                    KestraHttpClientAdapter.transportRetry(),
                     runContext.logger()
                 );
         }
