@@ -94,7 +94,7 @@ class CloudRunTest {
         // the compat client needs the RunContext of the run, which only exists when the task asks for the client
         Mockito.doAnswer(invocation ->
         {
-            var adapter = Mockito.spy(new KestraHttpClientAdapter(invocation.getArgument(0), null));
+            var adapter = Mockito.spy(new KestraHttpClientAdapter(invocation.getArgument(0), null, true, null));
             closeables.add(adapter);
             var snapshotClient = Airbyte.builder()
                 .client(new AbstractAirbyteCloud.ConnectionCompatHttpClient(adapter))

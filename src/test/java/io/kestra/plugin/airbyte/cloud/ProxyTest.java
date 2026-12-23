@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 @KestraTest
 @WireMockTest
 class ProxyTest {
+
     private static final String JOB = """
         { "jobId": 123, "status": "running", "jobType": "sync", "connectionId": "e3b1ce92-547c-436f-b1e8-23b6936c12cd", "startTime": "2024-01-15T10:00:00Z" }
         """;
@@ -44,7 +45,7 @@ class ProxyTest {
     private RunContextFactory runContextFactory;
 
     private KestraHttpClientAdapter adapter(ProxyConfiguration proxy) throws Exception {
-        return new KestraHttpClientAdapter(runContextFactory.of(Map.of()), proxy);
+        return new KestraHttpClientAdapter(runContextFactory.of(Map.of()), proxy, true, null);
     }
 
     @Test
@@ -93,7 +94,7 @@ class ProxyTest {
     @Test
     void rejectedProxyLoginIsNotRetried(WireMockRuntimeInfo wiremock) throws Exception {
         var runContext = runContextFactory.of(Map.of());
-        try (var proxy = new ConnectProxy(); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "wrong"))) {
+        try (var proxy = new ConnectProxy(); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "wrong"), true, null)) {
             var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
             var request = HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/123")).GET().build();
 
@@ -163,7 +164,8 @@ class ProxyTest {
 
     @Test
     void transportErrorIsAnIOException() throws Exception {
-        try (var adapter = adapter(null)) {
+        // a closed port never recovers: this adapter is built with the transport retries off, so the test does not wait the production five minutes out
+        try (var adapter = new KestraHttpClientAdapter(runContextFactory.of(Map.of()), null, false, null)) {
             assertThrows(IOException.class, () -> adapter.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:1/v1/jobs")).GET().build()));
         }
     }
@@ -197,7 +199,7 @@ class ProxyTest {
         stubFor(get(urlPathEqualTo("/v1/jobs/retry")).inScenario("retry").whenScenarioStateIs(STARTED).willReturn(aResponse().withStatus(500)).willSetStateTo("ok"));
         stubFor(get(urlPathEqualTo("/v1/jobs/retry")).inScenario("retry").whenScenarioStateIs("ok").willReturn(okJson(JOB)));
 
-        try (var adapter = new KestraHttpClientAdapter(runContext, null)) {
+        try (var adapter = new KestraHttpClientAdapter(runContext, null, true, null)) {
             var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
 
             var response = client.send(HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/retry")).GET().build());
@@ -211,7 +213,7 @@ class ProxyTest {
     void aTransientProxyRefusalIsRetriedButAForbiddenOneIsNot() throws Exception {
         var runContext = runContextFactory.of(Map.of());
         // the proxy refuses the first CONNECT with a 503 (retried), then with a 403 (an ACL: returned as is)
-        try (var proxy = new ConnectProxy(503, 403); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "s3cret"))) {
+        try (var proxy = new ConnectProxy(503, 403); var adapter = new KestraHttpClientAdapter(runContext, ConnectProxy.httpProxy(proxy.port(), "s3cret"), true, null)) {
             var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
 
             var response = client.send(HttpRequest.newBuilder(URI.create("https://api.airbyte.test/v1/jobs/1")).GET().build());
@@ -241,7 +243,7 @@ class ProxyTest {
 
     private void assertOversizedBodyIsNotRetried(WireMockRuntimeInfo wiremock) throws Exception {
         var runContext = runContextFactory.of(Map.of());
-        try (var adapter = new KestraHttpClientAdapter(runContext, null)) {
+        try (var adapter = new KestraHttpClientAdapter(runContext, null, true, null)) {
             var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
 
             var e = assertThrows(NonRetryableIOException.class, () -> client.send(HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/big")).GET().build()));
