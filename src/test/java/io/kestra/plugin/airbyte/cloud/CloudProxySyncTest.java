@@ -73,7 +73,7 @@ class CloudProxySyncTest {
 
     // keeps the real adapter and retry client of the task, only the SDK server URL points at WireMock
     private static AbstractAirbyteCloud.CloudClient cloudClient(RunContext runContext, Sync task, boolean retrying, WireMockRuntimeInfo wiremock) throws Exception {
-        var adapter = new KestraHttpClientAdapter(runContext, task.getProxy());
+        var adapter = new KestraHttpClientAdapter(runContext, task.getProxy(), true, null);
         var httpClient = retrying ? new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter) : new AbstractAirbyteCloud.ConnectionCompatHttpClient(adapter);
         var airbyte = Airbyte.builder().client(httpClient).serverURL(wiremock.getHttpBaseUrl() + "/v1").security(new Security().withBearerAuth("token")).build();
         return new AbstractAirbyteCloud.CloudClient(airbyte, adapter);

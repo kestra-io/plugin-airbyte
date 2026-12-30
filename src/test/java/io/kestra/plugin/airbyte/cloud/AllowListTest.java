@@ -30,7 +30,7 @@ class AllowListTest {
     @Test
     void aHostOutsideTheAllowedListFailsFastWithoutRetry(WireMockRuntimeInfo wiremock) throws Exception {
         var runContext = runContextFactory.of(Map.of());
-        try (var adapter = new KestraHttpClientAdapter(runContext, null)) {
+        try (var adapter = new KestraHttpClientAdapter(runContext, null, true, null)) {
             var client = new AbstractAirbyteCloud.CustomHttpClient(runContext, adapter);
             var request = HttpRequest.newBuilder(URI.create(wiremock.getHttpBaseUrl() + "/v1/jobs/1")).GET().build();
 

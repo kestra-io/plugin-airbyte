@@ -6,8 +6,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.Proxy;
 import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
@@ -17,6 +20,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
+
+import javax.net.ssl.SSLException;
+
+import org.apache.hc.client5.http.ConnectTimeoutException;
 
 import com.airbyte.api.utils.HTTPClient;
 
@@ -28,33 +35,48 @@ import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.runners.RunContext;
+import io.kestra.core.utils.RetryUtils;
 
 /**
  * Sends the Airbyte SDK requests through the Kestra {@link HttpClient}, the only client that supports an authenticated
  * proxy for HTTPS targets (the JDK client blocks Basic proxy authentication on tunnels) and the system proxy setting.
- * It does not retry: retries stay in {@link AbstractAirbyteCloud.CustomHttpClient}.
  */
 public class KestraHttpClientAdapter implements HTTPClient, Closeable {
     static final int MAX_BODY_BYTES = 10 * 1024 * 1024;
 
     private final HttpClient client;
     private final String proxyAddress;
+    private final String repeatablePostUrl;
+    private final RetryUtils.Instance<HttpResponse<InputStream>, Exception> retry;
 
-    public KestraHttpClientAdapter(RunContext runContext, ProxyConfiguration proxy) throws IllegalVariableEvaluationException {
+    KestraHttpClientAdapter(RunContext runContext, ProxyConfiguration proxy, boolean retryTransportFailures, String repeatablePostUrl) throws IllegalVariableEvaluationException {
         var rProxy = renderProxy(runContext, proxy);
         this.proxyAddress = rProxy == null ? null : rProxy.address() + ":" + rProxy.port();
+        this.repeatablePostUrl = repeatablePostUrl;
         this.client = HttpClient.builder()
             .runContext(runContext)
             .configuration(
                 HttpConfiguration.builder()
                     .proxy(rProxy == null ? null : proxy)
                     .allowFailed(Property.ofValue(true))
-                    // a single attempt, whatever the core defaults are: the SDK client owns the retry policy
+                    // a single attempt: core misses read timeouts and empty responses, so the transport retry lives in send() alone
                     .retry(Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(2)).maxAttempts(1).build())
+                    // status codes stay in the plugin's own loop: with allowFailed set, the client does not raise them
                     .retryOnStatusCodes(Property.ofValue(List.of()))
                     .retryableTransportFailureMethods(Property.ofValue(List.of()))
                     .build()
             )
+            .build();
+        this.retry = retryTransportFailures ? RetryUtils.of(transportRetry(), runContext.logger()) : null;
+    }
+
+    /** The transport retry policy shared with {@link AbstractAirbyteCloud.CustomHttpClient}: 1s doubling to 15s, for the retry window. */
+    static Exponential transportRetry() {
+        return Exponential.builder()
+            .interval(Duration.ofSeconds(1))
+            .maxInterval(Duration.ofSeconds(15))
+            .maxAttempts(-1)
+            .maxDuration(Duration.ofMinutes(5))
             .build();
     }
 
@@ -94,6 +116,66 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
 
     @Override
     public HttpResponse<InputStream> send(HttpRequest request) throws IOException, InterruptedException, URISyntaxException {
+        if (retry == null) {
+            return sendOnce(request);
+        }
+
+        var repeatable = isReadOnly(request.method()) || isTokenCall(request);
+        try {
+            return retry.run(
+                (httpResponse, error) -> error != null && (repeatable ? isRepeatableTransportFailure(error) : isNeverSent(error)),
+                () -> sendOnce(request)
+            );
+        } catch (Exception e) {
+            if (e instanceof InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw interrupted;
+            }
+            if (e instanceof IOException io) {
+                throw io;
+            }
+            if (e instanceof RetryUtils.RetryFailed && e.getCause() instanceof IOException io) {
+                throw io;
+            }
+            throw new IOException(e);
+        }
+    }
+
+    private static boolean isReadOnly(String method) {
+        return "GET".equals(method) || "HEAD".equals(method);
+    }
+
+    /** The client-credentials token call, the only POST the SDK sends that is safe to repeat. */
+    private boolean isTokenCall(HttpRequest request) {
+        return repeatablePostUrl != null && request.uri().equals(request.uri().resolve(repeatablePostUrl));
+    }
+
+    // any IOException except a rejected proxy login, a forbidden host or a TLS failure, including a body cut mid-read
+    static boolean isRepeatableTransportFailure(Throwable error) {
+        var repeatable = false;
+        for (var cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NonRetryableIOException || cause instanceof SSLException) {
+                return false;
+            }
+            repeatable |= cause instanceof IOException;
+        }
+        return repeatable;
+    }
+
+    // the connection was never established, so the server never saw the request and even a write is safe to send again
+    static boolean isNeverSent(Throwable error) {
+        for (var cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NonRetryableIOException) {
+                return false;
+            }
+            if (cause instanceof ConnectException || cause instanceof ConnectTimeoutException || cause instanceof UnknownHostException || cause instanceof NoRouteToHostException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private HttpResponse<InputStream> sendOnce(HttpRequest request) throws IOException, InterruptedException, URISyntaxException {
         var kestraRequest = toKestraRequest(request);
         var result = new AtomicReference<BufferedResponse>();
 
