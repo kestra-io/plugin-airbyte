@@ -178,7 +178,7 @@ public abstract class AbstractAirbyteCloud extends Task {
             try {
                 return retry
                     .run(
-                        // only status codes are replayed here: transport failures are retried by the Kestra HTTP client configuration
+                        // only status codes are replayed here: transport failures are retried by KestraHttpClientAdapter
                         (httpResponse, error) -> error == null && isRetryableStatus(httpResponse.statusCode()),
                         () -> delegate.send(request)
                     );

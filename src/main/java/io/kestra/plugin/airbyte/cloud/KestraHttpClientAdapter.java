@@ -6,6 +6,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.ConnectException;
 import java.net.Proxy;
 import java.net.URISyntaxException;
 import java.net.http.HttpRequest;
@@ -54,15 +55,11 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                 HttpConfiguration.builder()
                     .proxy(rProxy == null ? null : proxy)
                     .allowFailed(Property.ofValue(true))
-                    // core retries GET/HEAD transport failures, and a refused connection for any method
-                    .retry(
-                        retryTransportFailures
-                            ? transportRetry()
-                            : Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(2)).maxAttempts(1).build()
-                    )
+                    // a single attempt: core misses read timeouts and empty responses, so the transport retry lives in send() alone
+                    .retry(Exponential.builder().interval(Duration.ofSeconds(1)).maxInterval(Duration.ofSeconds(2)).maxAttempts(1).build())
                     // status codes stay in the plugin's own loop: with allowFailed set, the client does not raise them
                     .retryOnStatusCodes(Property.ofValue(List.of()))
-                    .retryableTransportFailureMethods(Property.ofValue(retryTransportFailures ? List.of("GET", "HEAD") : List.of()))
+                    .retryableTransportFailureMethods(Property.ofValue(List.of()))
                     .build()
             )
             .build();
@@ -118,15 +115,14 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
 
     @Override
     public HttpResponse<InputStream> send(HttpRequest request) throws IOException, InterruptedException, URISyntaxException {
-        var readOnly = isReadOnly(request.method());
-        var tokenCall = !readOnly && isTokenCall(request);
-        if (transportFallbackRetry == null || (!readOnly && !tokenCall)) {
+        if (transportFallbackRetry == null) {
             return sendOnce(request);
         }
 
+        var repeatable = isReadOnly(request.method()) || isTokenCall(request);
         try {
             return transportFallbackRetry.run(
-                (httpResponse, error) -> error != null && isRepeatableTransportFailure(error),
+                (httpResponse, error) -> error != null && (repeatable ? isRepeatableTransportFailure(error) : isRefusedConnection(error)),
                 () -> sendOnce(request)
             );
         } catch (Exception e) {
@@ -135,6 +131,9 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                 throw interrupted;
             }
             if (e instanceof IOException io) {
+                throw io;
+            }
+            if (e instanceof RetryUtils.RetryFailed && e.getCause() instanceof IOException io) {
                 throw io;
             }
             throw new IOException(e);
@@ -150,20 +149,29 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
         return repeatablePostUrl != null && repeatablePostUrl.equals(request.uri().toString());
     }
 
-    /**
-     * Any transport failure a retry can still fix: an IOException that is not a rejected proxy login or a forbidden host,
-     * and not a handshake or certificate failure. A read method's body is read in core's consumer, so a body cut mid-read
-     * arrives as an UncheckedIOException that core never retries; this covers it as well.
-     */
+    // any IOException except a rejected proxy login, a forbidden host or a TLS failure, including a body cut mid-read
     static boolean isRepeatableTransportFailure(Throwable error) {
         var repeatable = false;
-        for (var cause = error; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+        for (var cause = error; cause != null; cause = cause.getCause()) {
             if (cause instanceof NonRetryableIOException || cause instanceof SSLException) {
                 return false;
             }
             repeatable |= cause instanceof IOException;
         }
         return repeatable;
+    }
+
+    // a refused connection never reached the server, so even a write is safe to send again
+    static boolean isRefusedConnection(Throwable error) {
+        for (var cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NonRetryableIOException) {
+                return false;
+            }
+            if (cause instanceof ConnectException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private HttpResponse<InputStream> sendOnce(HttpRequest request) throws IOException, InterruptedException, URISyntaxException {
