@@ -12,6 +12,7 @@ import java.util.Map;
 
 import javax.net.ssl.SSLHandshakeException;
 
+import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.core5.http.NoHttpResponseException;
 import org.junit.jupiter.api.Test;
 
@@ -136,7 +137,7 @@ class RetryPolicyTest {
 
     @Test
     void aReadCutMidBodyIsRetried(WireMockRuntimeInfo wiremock) throws Exception {
-        // the body is read in core's consumer, so a cut mid-read skips core's retry and only the fallback can replay it
+        // the body is read in core's consumer, so a cut mid-read skips core's retry and only the adapter can replay it
         wiremock.getWireMock().register(
             get(urlPathEqualTo("/v1/jobs/5")).inScenario("chunk")
                 .whenScenarioStateIs(Scenario.STARTED)
@@ -215,11 +216,13 @@ class RetryPolicyTest {
     }
 
     @Test
-    void shouldResendAWriteOnlyWhenTheConnectionWasRefused() {
-        assertThat(KestraHttpClientAdapter.isRefusedConnection(new IOException("wrapped", new ConnectException("Connection refused"))), is(true));
-        assertThat(KestraHttpClientAdapter.isRefusedConnection(new SocketException("Connection reset")), is(false));
-        assertThat(KestraHttpClientAdapter.isRefusedConnection(new SocketTimeoutException("Read timed out")), is(false));
-        assertThat(KestraHttpClientAdapter.isRefusedConnection(new NonRetryableIOException("forbidden", new ConnectException("Connection refused"))), is(false));
+    void shouldResendAWriteOnlyWhenItWasNeverSent() {
+        assertThat(KestraHttpClientAdapter.isNeverSent(new IOException("wrapped", new ConnectException("Connection refused"))), is(true));
+        assertThat(KestraHttpClientAdapter.isNeverSent(new ConnectTimeoutException("Connect timed out")), is(true));
+        assertThat(KestraHttpClientAdapter.isNeverSent(new UnknownHostException("api.airbyte.com")), is(true));
+        assertThat(KestraHttpClientAdapter.isNeverSent(new SocketException("Connection reset")), is(false));
+        assertThat(KestraHttpClientAdapter.isNeverSent(new SocketTimeoutException("Read timed out")), is(false));
+        assertThat(KestraHttpClientAdapter.isNeverSent(new NonRetryableIOException("forbidden", new ConnectException("Connection refused"))), is(false));
     }
 
     @Test

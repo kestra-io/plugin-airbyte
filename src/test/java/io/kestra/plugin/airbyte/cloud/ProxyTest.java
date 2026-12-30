@@ -165,7 +165,8 @@ class ProxyTest {
     void transportErrorIsAnIOException() throws Exception {
         // transport retries off: a closed port never recovers and would wait out the 5-minute window
         try (var adapter = new KestraHttpClientAdapter(runContextFactory.of(Map.of()), null, false, null)) {
-            assertThrows(IOException.class, () -> adapter.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:1/v1/jobs")).GET().build()));
+            var e = assertThrows(IOException.class, () -> adapter.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:1/v1/jobs")).GET().build()));
+            assertThat(KestraHttpClientAdapter.isNeverSent(e), is(true));
         }
     }
 

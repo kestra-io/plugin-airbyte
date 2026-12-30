@@ -7,8 +7,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.Proxy;
 import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
@@ -20,6 +22,8 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLException;
+
+import org.apache.hc.client5.http.ConnectTimeoutException;
 
 import com.airbyte.api.utils.HTTPClient;
 
@@ -43,7 +47,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
     private final HttpClient client;
     private final String proxyAddress;
     private final String repeatablePostUrl;
-    private final RetryUtils.Instance<HttpResponse<InputStream>, Exception> transportFallbackRetry;
+    private final RetryUtils.Instance<HttpResponse<InputStream>, Exception> retry;
 
     KestraHttpClientAdapter(RunContext runContext, ProxyConfiguration proxy, boolean retryTransportFailures, String repeatablePostUrl) throws IllegalVariableEvaluationException {
         var rProxy = renderProxy(runContext, proxy);
@@ -63,11 +67,8 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
                     .build()
             )
             .build();
-        this.transportFallbackRetry = retryTransportFailures ? RetryUtils.of(transportRetry(), runContext.logger()) : null;
+        this.retry = retryTransportFailures ? RetryUtils.of(transportRetry(), runContext.logger()) : null;
     }
-
-    /** A transport failure that outlasts this window fails the task, as it did while the retry loop sat in the task itself. */
-    static final Duration RETRY_WINDOW = Duration.ofMinutes(5);
 
     /** The transport retry policy shared with {@link AbstractAirbyteCloud.CustomHttpClient}: 1s doubling to 15s, for the retry window. */
     static Exponential transportRetry() {
@@ -75,7 +76,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
             .interval(Duration.ofSeconds(1))
             .maxInterval(Duration.ofSeconds(15))
             .maxAttempts(-1)
-            .maxDuration(RETRY_WINDOW)
+            .maxDuration(Duration.ofMinutes(5))
             .build();
     }
 
@@ -115,14 +116,14 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
 
     @Override
     public HttpResponse<InputStream> send(HttpRequest request) throws IOException, InterruptedException, URISyntaxException {
-        if (transportFallbackRetry == null) {
+        if (retry == null) {
             return sendOnce(request);
         }
 
         var repeatable = isReadOnly(request.method()) || isTokenCall(request);
         try {
-            return transportFallbackRetry.run(
-                (httpResponse, error) -> error != null && (repeatable ? isRepeatableTransportFailure(error) : isRefusedConnection(error)),
+            return retry.run(
+                (httpResponse, error) -> error != null && (repeatable ? isRepeatableTransportFailure(error) : isNeverSent(error)),
                 () -> sendOnce(request)
             );
         } catch (Exception e) {
@@ -146,7 +147,7 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
 
     /** The client-credentials token call, the only POST the SDK sends that is safe to repeat. */
     private boolean isTokenCall(HttpRequest request) {
-        return repeatablePostUrl != null && repeatablePostUrl.equals(request.uri().toString());
+        return repeatablePostUrl != null && request.uri().equals(request.uri().resolve(repeatablePostUrl));
     }
 
     // any IOException except a rejected proxy login, a forbidden host or a TLS failure, including a body cut mid-read
@@ -161,13 +162,13 @@ public class KestraHttpClientAdapter implements HTTPClient, Closeable {
         return repeatable;
     }
 
-    // a refused connection never reached the server, so even a write is safe to send again
-    static boolean isRefusedConnection(Throwable error) {
+    // the connection was never established, so the server never saw the request and even a write is safe to send again
+    static boolean isNeverSent(Throwable error) {
         for (var cause = error; cause != null; cause = cause.getCause()) {
             if (cause instanceof NonRetryableIOException) {
                 return false;
             }
-            if (cause instanceof ConnectException) {
+            if (cause instanceof ConnectException || cause instanceof ConnectTimeoutException || cause instanceof UnknownHostException || cause instanceof NoRouteToHostException) {
                 return true;
             }
         }

@@ -124,7 +124,6 @@ public abstract class AbstractAirbyteCloud extends Task {
         }
     }
 
-    /** The client-credentials token call is the only POST that is safe to repeat, so the adapter retries it on a transport failure. */
     private String tokenCallUrl(RunContext runContext) throws IllegalVariableEvaluationException {
         if (this.clientId == null || this.clientSecret == null) {
             return null;
